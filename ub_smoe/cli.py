@@ -62,6 +62,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no_pseudo_grad", dest="use_pseudo_grad", action="store_false")
     p.add_argument("--pseudo_grad_eta", type=float, default=1e-4)
     p.add_argument("--pseudo_grad_gamma_iters", type=int, default=1)
+    p.add_argument("--pg_relative_scale", type=float, default=0.1,
+                   help="Rescale each micro-batch's injected pseudo-gradient so its total "
+                        "Frobenius norm is this fraction of the concurrent real gradient norm "
+                        "(default 0.1). Makes PG independent of lr, batch size, step count and "
+                        "optimizer. Set 0 for legacy absolute scaling.")
 
     # Training
     p.add_argument("--lr", dest="learning_rate", type=float, default=3e-4)
@@ -107,6 +112,7 @@ def _config_from_args(args: argparse.Namespace) -> UBSMoEConfig:
         use_pseudo_grad=args.use_pseudo_grad,
         pseudo_grad_eta=args.pseudo_grad_eta,
         pseudo_grad_gamma_iters=args.pseudo_grad_gamma_iters,
+        pg_relative_scale=args.pg_relative_scale,
         learning_rate=args.learning_rate,
         learning_rate_phi=args.learning_rate_phi,
         batch_size=args.batch_size,

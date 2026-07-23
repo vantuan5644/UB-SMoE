@@ -30,6 +30,7 @@ python -m ub_smoe.cli \
     --lora_r 16 --lora_alpha 32 --lora_dropout 0.05 \
     --phi_min -1.0 --phi_max 1.0 --preserve_top_n 2 --phi_momentum 0.5 \
     --use_pseudo_grad --pseudo_grad_eta 1e-4 --pseudo_grad_gamma_iters 1 \
+    --pg_relative_scale 0.1 \
     --lr 3e-4 --lr_phi 1e-3 \
     --batch_size 4 --grad_accum_steps 4 --epochs 1 \
     --max_grad_norm 1.0 --warmup_ratio 0.03 --router_aux_loss_coef 0.01 \

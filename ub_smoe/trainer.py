@@ -57,18 +57,23 @@ class PseudoGradTrainer(RouterAuxLossTrainer):
         pseudo_gradients: dict[str, torch.Tensor] | None = None,
         client_top_k: int,
         k_bar: float,
+        pg_relative_scale: float = 0.1,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.pseudo_gradients = pseudo_gradients or {}
         self.client_top_k = max(1, int(client_top_k))
         self.rho_c = math.sqrt(max(1e-8, float(k_bar)) / float(self.client_top_k))
+        self.pg_relative_scale = max(0.0, float(pg_relative_scale))
+        self._pg_microstep = 0
+        self._cached_real_grad_norm = 0.0
         if self.pseudo_gradients:
             logger.info(
-                "PseudoGradTrainer: %d pseudo-grad tensors, K_c=%d, rho_c=%.4f",
+                "PseudoGradTrainer: %d pseudo-grad tensors, K_c=%d, rho_c=%.4f, pg_relative_scale=%.3g",
                 len(self.pseudo_gradients),
                 self.client_top_k,
                 self.rho_c,
+                self.pg_relative_scale,
             )
 
     def training_step(self, model, inputs, num_items_in_batch=None):
@@ -92,13 +97,19 @@ class PseudoGradTrainer(RouterAuxLossTrainer):
     # Pseudo-gradient injection
     # ------------------------------------------------------------------ #
     def _apply_pseudo_grads(self, model: torch.nn.Module) -> None:
-        """For every non-activated expert in this step, add rho_c * G_tilde to its grads.
+        """Add the pseudo-gradient to every non-activated expert's grads this step.
 
         We iterate DMR blocks and read ``latest_selected_experts`` (set by
-        :meth:`DMRSparseMoeBlock.forward`). For each expert index not in that
-        set, we add the scaled pseudo-gradient to every trainable parameter
-        that lives under ``<block_name>.experts.<expert_idx>.*``.
+        :meth:`DMRSparseMoeBlock.forward`), then take the scaled pseudo-gradient of
+        every trainable parameter under ``<block_name>.experts.<expert_idx>.*``.
+        With ``pg_relative_scale > 0`` writes are deferred and the whole injection
+        is rescaled together (:meth:`_rescale_and_add`); otherwise each
+        ``rho_c * G_tilde`` is written straight onto ``.grad``.
         """
+        scale_to_norm = self._pg_target_norm(model) if self.pg_relative_scale > 0 else None
+        pending: list[tuple[torch.nn.Parameter, torch.Tensor]] | None = (
+            [] if scale_to_norm is not None else None
+        )
         with torch.no_grad():
             for name, module in model.named_modules():
                 if not isinstance(module, DMRSparseMoeBlock):
@@ -138,10 +149,56 @@ class PseudoGradTrainer(RouterAuxLossTrainer):
                             continue
 
                         scaled = pg.to(param.device, dtype=param.dtype) * self.rho_c
-                        if param.grad is None:
+                        if pending is not None:
+                            pending.append((param, scaled))
+                        elif param.grad is None:
                             param.grad = scaled.clone()
                         else:
                             param.grad.add_(scaled)
+
+        if pending is not None:
+            self._rescale_and_add(pending, scale_to_norm)
+
+    def _pg_target_norm(self, model: torch.nn.Module) -> float:
+        """Target Frobenius norm for this micro-batch's PG: ``pg_relative_scale`` x real grad norm.
+
+        Measured once per gradient-accumulation cycle, on the cycle's first micro-batch: the Trainer
+        zeroes grads after each optimizer step, so only then does ``.grad`` hold the real gradient
+        alone (uncontaminated by PG injected into later micro-batches). Reusing it for the rest of
+        the cycle keeps ``pg_relative_scale`` meaning PG's share of the accumulated gradient rather
+        than compounding once per micro-batch.
+        """
+        accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1) or 1))
+        if self._pg_microstep % accum == 0:
+            sq = 0.0
+            for p in model.parameters():
+                if p.requires_grad and p.grad is not None:
+                    sq += float(p.grad.detach().float().pow(2).sum())
+            self._cached_real_grad_norm = math.sqrt(sq)
+        self._pg_microstep += 1
+        return self.pg_relative_scale * self._cached_real_grad_norm
+
+    @staticmethod
+    def _rescale_and_add(
+        pending: list[tuple[torch.nn.Parameter, torch.Tensor]], scale_to_norm: float
+    ) -> None:
+        """Rescale the whole deferred injection to total norm ``scale_to_norm``, then add onto grads.
+
+        A total rescale rather than a per-element clip preserves PG's direction while fixing its
+        magnitude; the per-client ``rho_c`` constant cancels under it. Deferred because the factor
+        is only known once the whole batch's PG has been collected.
+        """
+        if not pending:
+            return
+        sq = sum(float(g.detach().float().pow(2).sum()) for _, g in pending)
+        norm = math.sqrt(sq)
+        alpha = (scale_to_norm / norm) if norm > 0.0 else 0.0
+        for param, g in pending:
+            g = g.mul_(alpha)
+            if param.grad is None:
+                param.grad = g
+            else:
+                param.grad.add_(g)
 
     def _lookup_pseudo_grad(self, param_name: str) -> torch.Tensor | None:
         """Find a pseudo-gradient tensor for ``param_name``.

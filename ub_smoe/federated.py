@@ -304,6 +304,7 @@ class FederatedTrainer:
             pseudo_gradients=self._pseudo_grads,
             client_top_k=K_c,
             k_bar=k_bar,
+            pg_relative_scale=self.config.pg_relative_scale,
         )
         trainer.train()
 

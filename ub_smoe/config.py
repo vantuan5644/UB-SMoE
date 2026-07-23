@@ -61,6 +61,7 @@ class UBSMoEConfig:
     use_pseudo_grad: bool = True
     pseudo_grad_eta: float = 1e-4
     pseudo_grad_gamma_iters: int = 1
+    pg_relative_scale: float = 0.1
 
     # Training
     learning_rate: float = 3e-4
